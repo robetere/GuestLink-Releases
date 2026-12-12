@@ -1,0 +1,71 @@
+name: GuestLink Releases FIFO
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: repository-fifo
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  truenas:
+    name: Check the public release index
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'robetere/GuestLink-Releases' && github.event.repository.private == false &&
+      github.actor == 'robetere' && github.triggering_actor == 'robetere'
+    runs-on: [self-hosted, Linux, X64, truenas]
+    timeout-minutes: 30
+    steps:
+      - name: Fetch and verify the queued revision
+        shell: bash
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/qualification.XXXXXXXX")"
+          printf 'WORK=%s\n' "$dir" >> "$GITHUB_ENV"
+          case "$GITHUB_SHA" in
+            *[!0-9a-f]*|'') exit 1 ;;
+          esac
+          case "${#GITHUB_SHA}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) exit 1 ;;
+          esac
+          git init --quiet --object-format="$format" "$dir/src"
+          cd "$dir/src"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          unset READ_TOKEN
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" GIT_TERMINAL_PROMPT=0 git fetch --no-tags --no-recurse-submodules --depth=1 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Verified %s commit %s on Linux.\n' "$format" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the public release index
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK/src"
+          test -s LICENSE
+          test -s README.md
+          grep -Fq 'https://github.com/robetere/GuestLink-Releases/releases' README.md
+          python3 -I - <<'PY'
+          import json, urllib.request
+          url = "https://api.github.com/repos/robetere/GuestLink-Releases/releases?per_page=20"
+          with urllib.request.urlopen(url,timeout=20) as response:
+              releases = json.load(response)
+          packages = [a for r in releases if not r["draft"] for a in r["assets"]
+                      if a["name"].lower().endswith(".apk") and a["state"] == "uploaded"]
+          if not packages or any(a["size"] <= 0 for a in packages):
+              raise SystemExit("No usable published APK index")
+          print(f"Verified metadata for {len(packages)} published APKs")
+          PY
+      - name: Remove this run's temporary checkout
+        if: always() && env.WORK != ''
+        shell: bash
+        run: |
+          case "$WORK" in "$RUNNER_TEMP"/qualification.????????) rm -rf -- "$WORK" ;; *) exit 1 ;; esac
